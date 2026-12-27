@@ -1,5 +1,9 @@
 package com.gzl.aitranslator
 
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,12 +19,15 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -29,23 +36,102 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+private const val VOICE_PROMPT = "请理解这段语音并直接回答"
 
 data class TerminalMessage(val role: String, val content: String)
 
 @Composable
 fun TerminalScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val recorder = remember { AudioRecorder(context) }
     val messages = remember { mutableStateListOf<TerminalMessage>() }
     var input by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
+    var recording by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+
+    DisposableEffect(Unit) {
+        onDispose { recorder.cancel() }
+    }
+
+    fun submit(label: String, request: suspend (suspend (String) -> Unit) -> SendResult) {
+        if (loading) return
+        messages.add(TerminalMessage("user", label))
+        messages.add(TerminalMessage("model", ""))
+        val modelIdx = messages.lastIndex
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                val result = StringBuilder()
+                val sendResult = request { token ->
+                    result.append(token)
+                    val current = result.toString()
+                    withContext(Dispatchers.Main) {
+                        messages[modelIdx] = TerminalMessage("model", current)
+                    }
+                }
+                when (sendResult) {
+                    SendResult.NotInitialized -> withContext(Dispatchers.Main) {
+                        messages[modelIdx] = TerminalMessage("model", "错误: 模型未就绪")
+                    }
+                    SendResult.Busy -> withContext(Dispatchers.Main) {
+                        messages[modelIdx] = TerminalMessage("model", "模型资源等待中...")
+                    }
+                    SendResult.Success -> { /* tokens already streamed */ }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
+                }
+            } finally {
+                withContext(Dispatchers.Main) { loading = false }
+            }
+        }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            recording = recorder.start()
+            if (!recording) messages.add(TerminalMessage("model", "无法启动录音"))
+        }
+    }
+
+    fun toggleRecording() {
+        if (loading) return
+        if (recording) {
+            recording = false
+            scope.launch(Dispatchers.IO) {
+                val wav = recorder.stop()
+                withContext(Dispatchers.Main) {
+                    if (wav != null) {
+                        submit("[语音]") { cb -> TranslationManager.sendAudioStream(wav, VOICE_PROMPT, cb) }
+                    } else {
+                        messages.add(TerminalMessage("model", "录音太短或失败"))
+                    }
+                }
+            }
+        } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            recording = recorder.start()
+            if (!recording) messages.add(TerminalMessage("model", "无法启动录音"))
+        } else {
+            permissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     val bgColor = Color(0xFF1E1E1E)
     val promptColor = Color(0xFF00FF00)
@@ -100,7 +186,7 @@ fun TerminalScreen(onBack: () -> Unit) {
             BasicTextField(
                 value = input,
                 onValueChange = { input = it },
-                enabled = !loading,
+                enabled = !loading && !recording,
                 textStyle = TextStyle(
                     color = promptColor,
                     fontFamily = FontFamily.Monospace,
@@ -111,7 +197,7 @@ fun TerminalScreen(onBack: () -> Unit) {
                     Box {
                         if (input.isEmpty()) {
                             Text(
-                                ">>> 输入要翻译的文字...",
+                                if (recording) "录音中，点击停止..." else ">>> 输入要翻译的文字...",
                                 color = Color.Gray,
                                 style = TextStyle(fontFamily = FontFamily.Monospace, fontSize = 14.sp)
                             )
@@ -121,44 +207,21 @@ fun TerminalScreen(onBack: () -> Unit) {
                 }
             )
             Spacer(Modifier.width(8.dp))
+            IconButton(onClick = { toggleRecording() }, enabled = !loading) {
+                Icon(
+                    if (recording) Icons.Filled.Stop else Icons.Filled.Mic,
+                    contentDescription = if (recording) "停止录音" else "语音输入",
+                    tint = if (recording) Color(0xFFEF5350) else MaterialTheme.colorScheme.primary
+                )
+            }
             Button(
                 onClick = {
                     val text = input.trim()
                     if (text.isBlank() || loading) return@Button
                     input = ""
-                    messages.add(TerminalMessage("user", text))
-                    messages.add(TerminalMessage("model", ""))
-                    val modelIdx = messages.lastIndex
-                    loading = true
-                    scope.launch(Dispatchers.IO) {
-                        try {
-                            val result = StringBuilder()
-                            val sendResult = TranslationManager.sendMessageStream(text) { token ->
-                                result.append(token)
-                                val current = result.toString()
-                                withContext(Dispatchers.Main) {
-                                    messages[modelIdx] = TerminalMessage("model", current)
-                                }
-                            }
-                            when (sendResult) {
-                                SendResult.NotInitialized -> withContext(Dispatchers.Main) {
-                                    messages[modelIdx] = TerminalMessage("model", "错误: 模型未就绪")
-                                }
-                                SendResult.Busy -> withContext(Dispatchers.Main) {
-                                    messages[modelIdx] = TerminalMessage("model", "模型资源等待中...")
-                                }
-                                SendResult.Success -> { /* tokens already streamed */ }
-                            }
-                        } catch (e: Exception) {
-                            withContext(Dispatchers.Main) {
-                                messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
-                            }
-                        } finally {
-                            withContext(Dispatchers.Main) { loading = false }
-                        }
-                    }
+                    submit(text) { cb -> TranslationManager.sendMessageStream(text, cb) }
                 },
-                enabled = !loading
+                enabled = !loading && !recording
             ) {
                 Text(if (loading) "..." else "发送")
             }
