@@ -46,7 +46,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+private const val VOICE_TRANSCRIBE_PROMPT = "请把这段语音原样转写为文字，只输出转写内容，不要添加任何解释。"
 private const val VOICE_PROMPT = "请理解这段语音并直接回答"
+
+private fun errorText(result: SendResult): String? = when (result) {
+    SendResult.NotInitialized -> "错误: 模型未就绪"
+    SendResult.Busy -> "模型资源等待中..."
+    SendResult.Success -> null
+}
 
 data class TerminalMessage(val role: String, val content: String)
 
@@ -81,14 +88,56 @@ fun TerminalScreen(onBack: () -> Unit) {
                         messages[modelIdx] = TerminalMessage("model", current)
                     }
                 }
-                when (sendResult) {
-                    SendResult.NotInitialized -> withContext(Dispatchers.Main) {
-                        messages[modelIdx] = TerminalMessage("model", "错误: 模型未就绪")
+                errorText(sendResult)?.let {
+                    withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
+                }
+            } finally {
+                withContext(Dispatchers.Main) { loading = false }
+            }
+        }
+    }
+
+    fun submitVoice(wav: ByteArray) {
+        if (loading) return
+        messages.add(TerminalMessage("user", "[语音] 识别中..."))
+        val userIdx = messages.lastIndex
+        messages.add(TerminalMessage("model", ""))
+        val modelIdx = messages.lastIndex
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                // 1. Transcribe the audio for display only; the answer still uses the original audio.
+                val transcript = StringBuilder()
+                val transcribeResult = TranslationManager.sendAudioStream(wav, VOICE_TRANSCRIBE_PROMPT) { token ->
+                    transcript.append(token)
+                    val text = transcript.toString().trim()
+                    withContext(Dispatchers.Main) {
+                        messages[userIdx] = TerminalMessage("user", if (text.isEmpty()) "[语音]" else "[语音] $text")
                     }
-                    SendResult.Busy -> withContext(Dispatchers.Main) {
-                        messages[modelIdx] = TerminalMessage("model", "模型资源等待中...")
+                }
+                errorText(transcribeResult)?.let {
+                    withContext(Dispatchers.Main) {
+                        messages[userIdx] = TerminalMessage("user", "[语音]")
+                        messages[modelIdx] = TerminalMessage("model", it)
                     }
-                    SendResult.Success -> { /* tokens already streamed */ }
+                    return@launch
+                }
+
+                // 2. Send the same audio again to get the actual reply.
+                val answer = StringBuilder()
+                val answerResult = TranslationManager.sendAudioStream(wav, VOICE_PROMPT) { token ->
+                    answer.append(token)
+                    val current = answer.toString()
+                    withContext(Dispatchers.Main) {
+                        messages[modelIdx] = TerminalMessage("model", current)
+                    }
+                }
+                errorText(answerResult)?.let {
+                    withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -117,7 +166,7 @@ fun TerminalScreen(onBack: () -> Unit) {
                 val wav = recorder.stop()
                 withContext(Dispatchers.Main) {
                     if (wav != null) {
-                        submit("[语音]") { cb -> TranslationManager.sendAudioStream(wav, VOICE_PROMPT, cb) }
+                        submitVoice(wav)
                     } else {
                         messages.add(TerminalMessage("model", "录音太短或失败"))
                     }
