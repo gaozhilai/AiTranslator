@@ -262,6 +262,64 @@ fun TerminalScreen(onBack: () -> Unit) {
         }
     }
 
+    fun submitImageVoice(image: PhotoAttachment, wav: ByteArray) {
+        if (loading) return
+        speaker.stop()
+        messages.add(TerminalMessage("user", "[图片][语音] 识别中..."))
+        val userIdx = messages.lastIndex
+        messages.add(TerminalMessage("model", ""))
+        val modelIdx = messages.lastIndex
+        loading = true
+        scope.launch(Dispatchers.IO) {
+            try {
+                // 1. Transcribe the spoken question so the user sees it and the image prompt is text.
+                val transcript = StringBuilder()
+                val transcribeResult = TranslationManager.sendAudioStream(wav, VOICE_TRANSCRIBE_PROMPT) { token ->
+                    transcript.append(token)
+                    val text = transcript.toString().trim()
+                    withContext(Dispatchers.Main) {
+                        messages[userIdx] = TerminalMessage(
+                            "user",
+                            if (text.isEmpty()) "[图片][语音]" else "[图片][语音] $text"
+                        )
+                    }
+                }
+                errorText(transcribeResult)?.let {
+                    withContext(Dispatchers.Main) {
+                        messages[userIdx] = TerminalMessage("user", "[图片][语音]")
+                        messages[modelIdx] = TerminalMessage("model", it)
+                    }
+                    return@launch
+                }
+
+                // 2. Ask the model about the attached photo using the transcribed question.
+                val question = transcript.toString().trim().ifBlank { "请描述这张图片的内容" }
+                val streamingSpeaker = StreamingSpeaker(speaker)
+                val answer = StringBuilder()
+                val answerResult = TranslationManager.sendImageStream(image.jpegBytes, question) { token ->
+                    answer.append(token)
+                    val current = answer.toString()
+                    withContext(Dispatchers.Main) {
+                        messages[modelIdx] = TerminalMessage("model", current)
+                        streamingSpeaker.onToken(token)
+                    }
+                }
+                errorText(answerResult)?.let {
+                    withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
+                }
+                if (answerResult == SendResult.Success) {
+                    withContext(Dispatchers.Main) { streamingSpeaker.flush() }
+                }
+            } catch (e: Exception) {
+                withContext(Dispatchers.Main) {
+                    messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
+                }
+            } finally {
+                withContext(Dispatchers.Main) { loading = false }
+            }
+        }
+    }
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -280,7 +338,13 @@ fun TerminalScreen(onBack: () -> Unit) {
                 val wav = recorder.stop()
                 withContext(Dispatchers.Main) {
                     if (wav != null) {
-                        submitVoice(wav)
+                        val image = photo
+                        if (image != null) {
+                            photo = null
+                            submitImageVoice(image, wav)
+                        } else {
+                            submitVoice(wav)
+                        }
                     } else {
                         messages.add(TerminalMessage("model", "录音太短或失败"))
                     }
@@ -410,7 +474,7 @@ fun TerminalScreen(onBack: () -> Unit) {
                 }
             )
             Spacer(Modifier.width(8.dp))
-            IconButton(onClick = { toggleRecording() }, enabled = !loading && photo == null) {
+            IconButton(onClick = { toggleRecording() }, enabled = !loading) {
                 Icon(
                     if (recording) Icons.Filled.Stop else Icons.Filled.Mic,
                     contentDescription = if (recording) "停止录音" else "语音输入",
