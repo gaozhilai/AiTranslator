@@ -21,6 +21,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.VolumeOff
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -61,19 +63,25 @@ data class TerminalMessage(val role: String, val content: String)
 fun TerminalScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val recorder = remember { AudioRecorder(context) }
+    val speaker = remember { TtsSpeaker(context) }
     val messages = remember { mutableStateListOf<TerminalMessage>() }
     var input by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
     var recording by remember { mutableStateOf(false) }
+    var muted by remember { mutableStateOf(true) }
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
     DisposableEffect(Unit) {
-        onDispose { recorder.cancel() }
+        onDispose {
+            recorder.cancel()
+            speaker.release()
+        }
     }
 
     fun submit(label: String, request: suspend (suspend (String) -> Unit) -> SendResult) {
         if (loading) return
+        speaker.stop()
         messages.add(TerminalMessage("user", label))
         messages.add(TerminalMessage("model", ""))
         val modelIdx = messages.lastIndex
@@ -91,6 +99,9 @@ fun TerminalScreen(onBack: () -> Unit) {
                 errorText(sendResult)?.let {
                     withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
                 }
+                if (sendResult == SendResult.Success) {
+                    withContext(Dispatchers.Main) { speaker.speak(result.toString()) }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
@@ -103,6 +114,7 @@ fun TerminalScreen(onBack: () -> Unit) {
 
     fun submitVoice(wav: ByteArray) {
         if (loading) return
+        speaker.stop()
         messages.add(TerminalMessage("user", "[语音] 识别中..."))
         val userIdx = messages.lastIndex
         messages.add(TerminalMessage("model", ""))
@@ -139,6 +151,9 @@ fun TerminalScreen(onBack: () -> Unit) {
                 errorText(answerResult)?.let {
                     withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
                 }
+                if (answerResult == SendResult.Success) {
+                    withContext(Dispatchers.Main) { speaker.speak(answer.toString()) }
+                }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
                     messages[modelIdx] = TerminalMessage("model", "错误: ${e.message}")
@@ -160,6 +175,7 @@ fun TerminalScreen(onBack: () -> Unit) {
 
     fun toggleRecording() {
         if (loading) return
+        speaker.stop()
         if (recording) {
             recording = false
             scope.launch(Dispatchers.IO) {
@@ -204,6 +220,19 @@ fun TerminalScreen(onBack: () -> Unit) {
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.padding(start = 8.dp).align(androidx.compose.ui.Alignment.CenterVertically)
             )
+            Spacer(Modifier.weight(1f))
+            IconButton(
+                onClick = {
+                    muted = !muted
+                    speaker.muted = muted
+                }
+            ) {
+                Icon(
+                    if (muted) Icons.Filled.VolumeOff else Icons.Filled.VolumeUp,
+                    contentDescription = if (muted) "开启朗读" else "静音",
+                    tint = Color.White
+                )
+            }
         }
 
         LazyColumn(
