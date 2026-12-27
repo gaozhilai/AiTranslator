@@ -25,7 +25,11 @@ object TranslationManager {
     suspend fun initialize(modelPath: String) {
         if (isInitialized) return
         Engine.setNativeMinLogSeverity(LogSeverity.ERROR)
-        val engineConfig = EngineConfig(modelPath = modelPath, audioBackend = Backend.CPU())
+        val engineConfig = EngineConfig(
+            modelPath = modelPath,
+            audioBackend = Backend.CPU(),
+            visionBackend = Backend.CPU()
+        )
         engine = Engine(engineConfig)
         engine!!.initialize()
         isInitialized = true
@@ -41,6 +45,16 @@ object TranslationManager {
         onToken: suspend (String) -> Unit
     ): SendResult = send(
         Contents.of(Content.AudioBytes(audioWav), Content.Text(instruction)),
+        onToken
+    )
+
+    /** Sends an image (JPEG/PNG bytes) with a text instruction to the model. */
+    suspend fun sendImageStream(
+        imageBytes: ByteArray,
+        instruction: String,
+        onToken: suspend (String) -> Unit
+    ): SendResult = send(
+        Contents.of(Content.ImageBytes(imageBytes), Content.Text(instruction)),
         onToken
     )
 
