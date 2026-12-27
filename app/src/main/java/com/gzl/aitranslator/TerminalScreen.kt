@@ -176,6 +176,7 @@ fun TerminalScreen(onBack: () -> Unit) {
     fun submit(label: String, request: suspend (suspend (String) -> Unit) -> SendResult) {
         if (loading) return
         speaker.stop()
+        val streamingSpeaker = StreamingSpeaker(speaker)
         messages.add(TerminalMessage("user", label))
         messages.add(TerminalMessage("model", ""))
         val modelIdx = messages.lastIndex
@@ -188,13 +189,14 @@ fun TerminalScreen(onBack: () -> Unit) {
                     val current = result.toString()
                     withContext(Dispatchers.Main) {
                         messages[modelIdx] = TerminalMessage("model", current)
+                        streamingSpeaker.onToken(token)
                     }
                 }
                 errorText(sendResult)?.let {
                     withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
                 }
                 if (sendResult == SendResult.Success) {
-                    withContext(Dispatchers.Main) { speaker.speak(result.toString()) }
+                    withContext(Dispatchers.Main) { streamingSpeaker.flush() }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
@@ -234,19 +236,21 @@ fun TerminalScreen(onBack: () -> Unit) {
                 }
 
                 // 2. Send the same audio again to get the actual reply.
+                val streamingSpeaker = StreamingSpeaker(speaker)
                 val answer = StringBuilder()
                 val answerResult = TranslationManager.sendAudioStream(wav, VOICE_PROMPT) { token ->
                     answer.append(token)
                     val current = answer.toString()
                     withContext(Dispatchers.Main) {
                         messages[modelIdx] = TerminalMessage("model", current)
+                        streamingSpeaker.onToken(token)
                     }
                 }
                 errorText(answerResult)?.let {
                     withContext(Dispatchers.Main) { messages[modelIdx] = TerminalMessage("model", it) }
                 }
                 if (answerResult == SendResult.Success) {
-                    withContext(Dispatchers.Main) { speaker.speak(answer.toString()) }
+                    withContext(Dispatchers.Main) { streamingSpeaker.flush() }
                 }
             } catch (e: Exception) {
                 withContext(Dispatchers.Main) {
