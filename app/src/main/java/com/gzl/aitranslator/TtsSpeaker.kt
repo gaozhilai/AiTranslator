@@ -1,9 +1,11 @@
 package com.gzl.aitranslator
 
 import android.content.Context
+import android.media.AudioAttributes
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
 /** Speaks reply text using the system TextToSpeech engine. */
@@ -17,20 +19,48 @@ class TtsSpeaker(context: Context) {
     private var tts: TextToSpeech? = null
     private var ready = false
     private var utteranceId = 0
-    private val pending = ArrayDeque<String>()
+    private val queue = ArrayDeque<String>()
+    private var speaking = false
+    private var activeUtteranceId: String? = null
+    private var appliedLocale: Locale? = null
+    private val unsupportedLocales = mutableSetOf<Locale>()
     private val mainHandler = Handler(Looper.getMainLooper())
 
     init {
         tts = TextToSpeech(context.applicationContext) { status ->
             mainHandler.post {
                 ready = status == TextToSpeech.SUCCESS
-                if (ready) {
-                    val queued = pending.toList()
-                    pending.clear()
-                    queued.forEachIndexed { index, text -> enqueue(text, flush = index == 0) }
-                } else {
-                    pending.clear()
+                if (!ready) {
+                    queue.clear()
+                    return@post
                 }
+                tts?.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                    override fun onStart(utteranceId: String?) = Unit
+
+                    override fun onDone(utteranceId: String?) {
+                        mainHandler.post { onUtteranceFinished(utteranceId) }
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun onError(utteranceId: String?) {
+                        mainHandler.post { onUtteranceFinished(utteranceId) }
+                    }
+
+                    override fun onError(utteranceId: String?, errorCode: Int) {
+                        mainHandler.post { onUtteranceFinished(utteranceId) }
+                    }
+
+                    override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                        mainHandler.post { onUtteranceFinished(utteranceId) }
+                    }
+                })
+                pump()
             }
         }
     }
@@ -43,40 +73,79 @@ class TtsSpeaker(context: Context) {
         if (muted) return
         val content = cleanForSpeech(text)
         if (content.isEmpty()) return
-        if (!ready) {
-            pending.addLast(content)
-            return
+        if (flush) {
+            queue.clear()
+            if (speaking) {
+                speaking = false
+                activeUtteranceId = null
+                tts?.stop()
+            }
         }
-        enqueue(content, flush)
+        queue.addLast(content)
+        if (ready) pump()
     }
 
-    private fun enqueue(content: String, flush: Boolean) {
-        val chinese = content.any { it in '\u4e00'..'\u9fff' }
-        val locale = if (chinese) Locale.SIMPLIFIED_CHINESE else Locale.getDefault()
-        val result = tts?.setLanguage(locale)
-        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            tts?.setLanguage(if (chinese) Locale.getDefault() else Locale.SIMPLIFIED_CHINESE)
+    /** Speaks one utterance at a time, avoiding engine-level QUEUE_ADD bursts that crackle. */
+    private fun pump() {
+        if (!ready || muted || speaking) return
+        val next = queue.removeFirstOrNull() ?: return
+        val engine = tts ?: return
+        val id = "reply-${utteranceId++}"
+        activeUtteranceId = id
+        speaking = true
+        applyLocale(engine, next)
+        val result = engine.speak(next, TextToSpeech.QUEUE_FLUSH, null, id)
+        if (result != TextToSpeech.SUCCESS) {
+            speaking = false
+            activeUtteranceId = null
         }
-        tts?.speak(
-            content,
-            if (flush) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,
-            null,
-            "reply-${utteranceId++}"
-        )
+    }
+
+    private fun onUtteranceFinished(utteranceId: String?) {
+        if (utteranceId != activeUtteranceId) return
+        speaking = false
+        activeUtteranceId = null
+        if (!muted && queue.isNotEmpty()) {
+            // A short pause between sentences keeps boundaries clean on engines that click when chained.
+            mainHandler.postDelayed({ pump() }, SENTENCE_GAP_MS)
+        }
+    }
+
+    private fun applyLocale(engine: TextToSpeech, text: String) {
+        val desired = if (text.any { it in '\u4e00'..'\u9fff' }) Locale.SIMPLIFIED_CHINESE else Locale.US
+        val target = if (desired in unsupportedLocales) Locale.getDefault() else desired
+        if (target == appliedLocale) return
+        val result = engine.setLanguage(target)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            unsupportedLocales.add(target)
+            val fallback = Locale.getDefault()
+            if (fallback != target) engine.setLanguage(fallback)
+            appliedLocale = fallback
+        } else {
+            appliedLocale = target
+        }
     }
 
     fun stop() {
-        pending.clear()
+        queue.clear()
+        speaking = false
+        activeUtteranceId = null
         tts?.stop()
     }
 
     fun release() {
-        pending.clear()
+        queue.clear()
+        speaking = false
+        activeUtteranceId = null
         mainHandler.removeCallbacksAndMessages(null)
         tts?.stop()
         tts?.shutdown()
         tts = null
         ready = false
+    }
+
+    private companion object {
+        const val SENTENCE_GAP_MS = 60L
     }
 }
 
